@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs/promises'),path=require('node:path');
+const {launch,editable,stop,root}=require('./harness.cjs');
+const {modal,keys,nativeDialogs}=require('./lifecycle.cjs');
+const action=require('./file-action.cjs'),choose=require('./save-as-native.cjs').path;
+const marker='Synthetic PDF #175 native annotation';
+const valid=bytes=>assert.equal(bytes.subarray(0,5).toString(),'%PDF-');
+const outputReady=(env,field)=>env.page.waitForFunction(field=>window[field]||EOLocalFailure,field,{timeout:90000});
+async function noOffice(env){
+ assert.equal(await env.page.evaluate(()=>typeof EOLocalSession.win.EOWasmConvert),'undefined');
+ assert(!env.requests.some(r=>r.url.includes('/wasm-convert/')));
+ assert.equal(env.errors.length,0,JSON.stringify(env.errors));
+}
+(async()=>{
+ assert(process.env.EO_PACKAGE_EXECUTABLE,'Use a packaged ElixirOffice test build');
+ const source=path.join(root,'fixtures/pdf175-plain.pdf'),protectedFile=path.join(root,'fixtures/pdf175-protected.pdf');
+ const original=await fs.readFile(source),encrypted=await fs.readFile(protectedFile);
+ const saveAs=path.join(root,'fixtures/pdf175-save-as.pdf'),download=path.join(root,'fixtures/pdf175-download.pdf');
+ let env;
+ try{
+  env=await launch({file:source,profile:'pdf175-original'});await editable(env);
+  assert.equal(await env.page.evaluate(()=>EOLocalSession.controller.canSave()),true);
+  await env.page.evaluate(marker=>{const s=EOLocalSession,c=new s.win.Asc.asc_CCommentDataWord(null);c.asc_putText(marker);c.asc_putUserName('Synthetic author');c.asc_putUserId('local');c.asc_putTime(String(Date.now()));s.api.asc_addComment(c);s.api.CheckChangedDocument()},marker);
+  await env.page.waitForFunction(()=>EOLocalSession.controller.isModified());
+  await action(env.page,'save');await outputReady(env,'EOLastSave');
+  assert.equal(await env.page.evaluate(()=>EOLocalFailure),null);
+  const saved=await fs.readFile(source);valid(saved);assert(saved.length>original.length);assert.deepEqual(saved.subarray(0,original.length),original);console.log('PASS native File > Save');
+
+  await env.page.evaluate(()=>{window.EOLastSave=null;});
+  await action(env.page,'save-as','pdf');await choose(env,saveAs);await outputReady(env,'EOLastSave');
+  assert.equal(await env.page.evaluate(()=>EOLocalFailure),null);valid(await fs.readFile(saveAs));assert.deepEqual(await fs.readFile(source),saved);console.log('PASS native File > Save As PDF');
+
+  await env.page.evaluate(()=>{window.EOLastPdf=null;const s=EOLocalSession,w=s.win,left=w.PDFE.getController('LeftMenu');left._saveAsFormat(left.leftMenu.menuFile,w.Asc.c_oAscFileType.PDF,'.pdf');});
+  await choose(env,download);await outputReady(env,'EOLastPdf');
+  assert.equal(await env.page.evaluate(()=>EOLocalFailure),null);valid(await fs.readFile(download));console.log('PASS PDF Download as through the native destination chooser');
+
+  await action(env.page,'print');const printDialog=await modal(env);keys(env,'escape',undefined,{window:printDialog});
+  for(let n=0;n<100&&nativeDialogs(env).includes(printDialog);n++)await new Promise(r=>setTimeout(r,50));
+  assert(!nativeDialogs(env).includes(printDialog));console.log('PASS native Print dialog opened and cancelled; no physical print');
+  await noOffice(env);await stop(env);env=null;
+  for(const [name,file] of [['saved copy',saveAs],['downloaded copy',download]]){
+    env=await launch({file,profile:'pdf175-reopen-'+name.replace(' ','-')});await editable(env);
+    assert(await env.page.evaluate(m=>EOLocalSession.api.getPDFDoc().annots.some(a=>a.GetContents()===m),marker));
+    await noOffice(env);await stop(env);env=null;console.log('PASS annotation persisted in '+name);
+  }
+  env=await launch({file:protectedFile,profile:'pdf175-encrypted',onPage:async page=>{
+    const f=page.frameLocator('#workspace iframe'), password=f.locator('input[type=password]').first();
+    await password.waitFor({state:'visible',timeout:45000});
+    const dialog=f.locator('.asc-window.modal').filter({has:f.locator('input[type=password]')});
+    await password.fill('synthetic-only');
+    await dialog.getByRole('button',{name:/^ok$|^open$/i}).first().click();
+  }});await editable(env);
+  assert.equal(await env.page.evaluate(()=>EOLocalSession.api.DocumentRenderer.file.pages.length),2);
+  assert.equal(await env.page.evaluate(()=>EOLocalSession.controller.canSave()),false);
+  assert.deepEqual(await fs.readFile(protectedFile),encrypted);
+  await noOffice(env);console.log('PASS packaged encrypted PDF; original unchanged');
+ }finally{if(env)await stop(env);}
+})().catch(error=>{console.error(error);process.exitCode=1;});

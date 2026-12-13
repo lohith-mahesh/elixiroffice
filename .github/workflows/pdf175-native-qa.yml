@@ -1,0 +1,74 @@
+name: PDF PR 175 packaged Linux QA
+on:
+  push:
+    branches: [qa/pdf-175-packaged-linux]
+permissions:
+  contents: read
+jobs:
+  native-pdf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Fetch public QA source and official release
+        env:
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          set -euxo pipefail
+          git init .
+          git fetch --depth 1 https://github.com/lohith-mahesh/elixiroffice.git "$CHECKOUT_SHA"
+          git checkout --detach FETCH_HEAD
+          sudo apt-get -qq update
+          sudo apt-get -qq install xvfb xauth x11-utils libgtk-3-0t64 libnss3 libasound2t64 libgbm1 python3-reportlab
+          curl --fail --location --retry 3 --max-time 240 -o "$RUNNER_TEMP/elixir098.deb" 'https://github.com/leag1234/elixiroffice/releases/download/v0.9.8/ElixirOffice-0.9.8-linux-amd64.deb'
+          printf '%s  %s\n' c0f81368f4db535aa9f8a427e4ffaa7aad1c5b63fe512fd57b7e0cdaf17eacab "$RUNNER_TEMP/elixir098.deb" | sha256sum --check
+      - name: Prepare candidate packaged app
+        run: |
+          set -euxo pipefail
+          node --version
+          qa="$(mktemp -d /tmp/eo175.XXXXXX)"
+          printf 'EO_QA=%s\n' "$qa" >> "$GITHUB_ENV"
+          npm install --prefix "$qa/tools" --no-audit --no-fund @electron/asar@3.4.1 playwright-core@1.58.2
+          dpkg-deb -x "$RUNNER_TEMP/elixir098.deb" "$qa/pkg"
+          package="$qa/pkg/opt/ElixirOffice"
+          "$qa/tools/node_modules/.bin/asar" extract "$package/resources/app.asar" "$qa/app"
+          cp desktop/renderer.js "$qa/app/renderer.js"
+          "$qa/tools/node_modules/.bin/asar" pack "$qa/app" "$package/resources/app.next.asar"
+          mv "$package/resources/app.next.asar" "$package/resources/app.asar"
+          sudo chown root:root "$package/chrome-sandbox"
+          sudo chmod 4755 "$package/chrome-sandbox"
+          printf 'EO_PACKAGE_EXECUTABLE=%s\nEO_PLAYWRIGHT=%s\n' "$package/elixiroffice" "$qa/tools/node_modules/playwright-core" >> "$GITHUB_ENV"
+      - name: Test real packaged PDF flows on a private display
+        run: |
+          set -euxo pipefail
+          export EO_DESKTOP_ROOT="$PWD" EO_DESKTOP_DISPLAY=:93 EO_TEST_FONT_DECLINED=1
+          export XDG_RUNTIME_DIR="$EO_QA/xdg"
+          install -m 700 -d "$XDG_RUNTIME_DIR"
+          mkdir -p fixtures
+          /usr/bin/python3 - <<'PY'
+          from reportlab.pdfgen import canvas
+          from reportlab.lib.pdfencrypt import StandardEncryption
+          for name, encryption in [('plain', None), ('protected', StandardEncryption('synthetic-only', 'synthetic-owner', strength=128))]:
+              c = canvas.Canvas(f'fixtures/pdf175-{name}.pdf', encrypt=encryption, pageCompression=0)
+              for i in [1,2]:
+                  c.drawString(65,790,f'Synthetic PDF 175: page {i}')
+                  c.showPage()
+              c.save()
+          PY
+          touch desktop.Xauthority
+          chmod 600 desktop.Xauthority
+          xauth -f desktop.Xauthority add "$EO_DESKTOP_DISPLAY" MIT-MAGIC-COOKIE-1 "$(openssl rand -hex 16)"
+          Xvfb "$EO_DESKTOP_DISPLAY" -screen 0 1280x900x24 -auth "$PWD/desktop.Xauthority" -nolisten tcp -noreset &
+          export EO_XVFB_PID=$!
+          trap 'kill "$EO_XVFB_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if DISPLAY="$EO_DESKTOP_DISPLAY" XAUTHORITY="$PWD/desktop.Xauthority" xdpyinfo >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          DISPLAY="$EO_DESKTOP_DISPLAY" XAUTHORITY="$PWD/desktop.Xauthority" xdpyinfo >/dev/null
+          node tests/desktop/pdf-175-packaged-smoke.cjs
+      - name: Print scoped diagnostic tails on failure
+        if: failure()
+        run: |
+          for f in results/pdf175-*.log; do
+            [ ! -f "$f" ] || tail -30 "$f"
+          done
