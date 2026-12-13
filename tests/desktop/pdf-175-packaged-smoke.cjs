@@ -8,6 +8,16 @@ const action=require('./file-action.cjs'),choose=require('./save-as-native.cjs')
 const marker='Synthetic PDF #175 native annotation';
 const valid=bytes=>assert.equal(bytes.subarray(0,5).toString(),'%PDF-');
 const outputReady=(env,field)=>env.page.waitForFunction(field=>window[field]||EOLocalFailure,field,{timeout:90000});
+function ink(pdf,n){
+ const image=execFileSync('pdftoppm',['-f',String(n),'-l',String(n),'-singlefile','-r','90','-gray',pdf],{maxBuffer:8*1024*1024});
+ const header=/^P5\s+(\d+)\s+(\d+)\s+255\n/.exec(image.subarray(0,100).toString('ascii'));
+ assert(header,'Expected a rendered grayscale PGM');
+ const width=Number(header[1]),height=Number(header[2]),pixels=image.subarray(header[0].length);
+ assert.equal(pixels.length,width*height);
+ let left=width,right=0,dark=0;
+ for(let k=0;k<pixels.length;k++)if(pixels[k]<110){const x=k%width;left=Math.min(left,x);right=Math.max(right,x);dark++;}
+ return {dark,span:right-left+1};
+}
 async function noOffice(env){
  assert.equal(await env.page.evaluate(()=>typeof EOLocalSession.win.EOWasmConvert),'undefined');
  assert(!env.requests.some(r=>r.url.includes('/wasm-convert/')));
@@ -20,6 +30,18 @@ async function noOffice(env){
  const saveAs=path.join(root,'fixtures/pdf175-save-as.pdf'),download=path.join(root,'fixtures/pdf175-download.pdf');
  let env;
  try{
+  env=await launch({file:protectedFile,profile:'pdf175-encrypted',onPage:async page=>{
+    const f=page.frameLocator('#workspace iframe'), password=f.locator('input[type=password]').first();
+    await password.waitFor({state:'visible',timeout:45000});
+    const dialog=f.locator('.asc-window.modal').filter({has:f.locator('input[type=password]')});
+    await password.fill('synthetic-only');
+    await dialog.getByRole('button',{name:/^ok$|^open$/i}).first().click();
+  }});await editable(env);
+  assert.equal(await env.page.evaluate(()=>EOLocalSession.api.DocumentRenderer.file.pages.length),2);
+  assert.equal(await env.page.evaluate(()=>EOLocalSession.controller.canSave()),false);
+  assert.deepEqual(await fs.readFile(protectedFile),encrypted);
+  await noOffice(env);console.log('PASS packaged encrypted PDF; original unchanged');
+  await stop(env);env=null;
   env=await launch({file:source,profile:'pdf175-original'});await editable(env);
   assert.equal(await env.page.evaluate(()=>EOLocalSession.controller.canSave()),true);
   await env.page.evaluate(marker=>{const s=EOLocalSession,c=new s.win.Asc.asc_CCommentDataWord(null);c.asc_putText(marker);c.asc_putUserName('Synthetic author');c.asc_putUserId('local');c.asc_putTime(String(Date.now()));s.api.asc_addComment(c);s.api.CheckChangedDocument()},marker);
@@ -60,24 +82,21 @@ async function noOffice(env){
    await new Promise(r=>setTimeout(r,100));
   }
   assert(printed,'Native Print should produce a two-page file in the isolated virtual queue');
-  assert.match(execFileSync('pdftotext',[printed,'-'],{encoding:'utf8'}),/Synthetic PDF 175: page 1/);
-  console.log('PASS native Print to virtual CUPS-PDF queue; no physical print');
+  assert.match(execFileSync('pdftotext',[printed,'-'],{encoding:'utf8'}),/Synthetic PDF 175: page 2/);
+  // The annotated page may be flattened by the printer. Inspect the rendered
+  // output so losing extractable text is not mistaken for a blank first page.
+  for(const n of [1,2]){
+   const pixels=ink(printed,n);
+   console.log('Printed page',n,'rendered pixels',JSON.stringify(pixels));
+   assert(pixels.dark>=120&&pixels.span>=65,'Printed page '+n+' lacks the expected visible content');
+  }
+  console.log('PASS native Print to virtual CUPS-PDF queue; both pages rendered; no physical print');
   await noOffice(env);await stop(env);env=null;
   for(const [name,file] of [['saved copy',saveAs],['downloaded copy',download]]){
     env=await launch({file,profile:'pdf175-reopen-'+name.replace(' ','-')});await editable(env);
     assert(await env.page.evaluate(m=>EOLocalSession.api.getPDFDoc().annots.some(a=>a.GetContents()===m),marker));
     await noOffice(env);await stop(env);env=null;console.log('PASS annotation persisted in '+name);
   }
-  env=await launch({file:protectedFile,profile:'pdf175-encrypted',onPage:async page=>{
-    const f=page.frameLocator('#workspace iframe'), password=f.locator('input[type=password]').first();
-    await password.waitFor({state:'visible',timeout:45000});
-    const dialog=f.locator('.asc-window.modal').filter({has:f.locator('input[type=password]')});
-    await password.fill('synthetic-only');
-    await dialog.getByRole('button',{name:/^ok$|^open$/i}).first().click();
-  }});await editable(env);
-  assert.equal(await env.page.evaluate(()=>EOLocalSession.api.DocumentRenderer.file.pages.length),2);
-  assert.equal(await env.page.evaluate(()=>EOLocalSession.controller.canSave()),false);
-  assert.deepEqual(await fs.readFile(protectedFile),encrypted);
-  await noOffice(env);console.log('PASS packaged encrypted PDF; original unchanged');
+
  }finally{if(env)await stop(env);}
 })().catch(error=>{console.error(error);process.exitCode=1;});
