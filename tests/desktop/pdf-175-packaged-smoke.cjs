@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs/promises'),path=require('node:path');
+const {execFileSync}=require('node:child_process');
 const {launch,editable,stop,root}=require('./harness.cjs');
 const {modal,keys,nativeDialogs}=require('./lifecycle.cjs');
 const action=require('./file-action.cjs'),choose=require('./save-as-native.cjs').path;
@@ -41,9 +42,26 @@ async function noOffice(env){
   assert.equal(result.error,null);assert.equal(result.output?.name,path.basename(download),JSON.stringify(result));
   valid(await fs.readFile(download));console.log('PASS PDF Download as through the native warning and destination chooser');
 
-  await action(env.page,'print');const printDialog=await modal(env);keys(env,'escape',undefined,{window:printDialog});
-  for(let n=0;n<100&&nativeDialogs(env).includes(printDialog);n++)await new Promise(r=>setTimeout(r,50));
-  assert(!nativeDialogs(env).includes(printDialog));console.log('PASS native Print dialog opened and cancelled; no physical print');
+  const printDir=process.env.EO_PDF175_PRINT_DIR;
+  assert(printDir,'Use the isolated virtual PDF printer on the QA runner');
+  assert.match(execFileSync('lpstat',['-d'],{encoding:'utf8'}),/^system default destination: EO175_PDF\s*$/);
+  assert(execFileSync('lpstat',['-v','EO175_PDF'],{encoding:'utf8'}).trim().endsWith('cups-pdf:/'));
+  const beforePrint=new Set(await fs.readdir(printDir));
+  await env.page.evaluate(()=>{window.EOLastPdf=null;});
+  await action(env.page,'print');const printDialog=await modal(env);
+  keys(env,'return',undefined,{window:printDialog});
+  await outputReady(env,'EOLastPdf');
+  const printResult=await env.page.evaluate(()=>({error:EOLocalFailure,output:EOLastPdf}));
+  assert.equal(printResult.error,null);assert.equal(printResult.output?.printed,true,JSON.stringify(printResult));
+  let printed;
+  for(let n=0;n<100;n++){
+   const names=(await fs.readdir(printDir)).filter(f=>!beforePrint.has(f)&&f.toLowerCase().endsWith('.pdf'));
+   if(names.length===1){const candidate=path.join(printDir,names[0]);try{if(/Pages:\s+2\s*$/m.test(execFileSync('pdfinfo',[candidate],{encoding:'utf8',stdio:['ignore','pipe','ignore']}))){printed=candidate;break;}}catch{}}
+   await new Promise(r=>setTimeout(r,100));
+  }
+  assert(printed,'Native Print should produce a two-page file in the isolated virtual queue');
+  assert.match(execFileSync('pdftotext',[printed,'-'],{encoding:'utf8'}),/Synthetic PDF 175: page 1/);
+  console.log('PASS native Print to virtual CUPS-PDF queue; no physical print');
   await noOffice(env);await stop(env);env=null;
   for(const [name,file] of [['saved copy',saveAs],['downloaded copy',download]]){
     env=await launch({file,profile:'pdf175-reopen-'+name.replace(' ','-')});await editable(env);

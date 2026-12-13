@@ -19,7 +19,7 @@ jobs:
           git fetch --depth 1 https://github.com/lohith-mahesh/elixiroffice.git "$CHECKOUT_SHA"
           git checkout --detach FETCH_HEAD
           sudo apt-get -qq update
-          sudo apt-get -qq install xvfb xauth x11-utils libgtk-3-0t64 libnss3 libasound2t64 libgbm1 python3-reportlab
+          sudo apt-get -qq install xvfb xauth x11-utils libgtk-3-0t64 libnss3 libasound2t64 libgbm1 python3-reportlab cups printer-driver-cups-pdf poppler-utils
           curl --fail --location --retry 3 --max-time 240 -o "$RUNNER_TEMP/elixir098.deb" 'https://github.com/leag1234/elixiroffice/releases/download/v0.9.8/ElixirOffice-0.9.8-linux-amd64.deb'
           printf '%s  %s\n' c0f81368f4db535aa9f8a427e4ffaa7aad1c5b63fe512fd57b7e0cdaf17eacab "$RUNNER_TEMP/elixir098.deb" | sha256sum --check
       - name: Prepare candidate packaged app
@@ -68,6 +68,15 @@ jobs:
             sleep 0.1
           done
           DISPLAY="$EO_DESKTOP_DISPLAY" XAUTHORITY="$PWD/desktop.Xauthority" xdpyinfo >/dev/null
+          # Provision a virtual printer only on the ephemeral runner. Never use a physical device.
+          sudo systemctl start cups
+          model="$(lpinfo -m | awk 'tolower($0) ~ /cups[- ]pdf/ {print $1;found=1;exit} END {if(!found) exit 1}')"
+          sudo lpadmin -p EO175_PDF -E -v cups-pdf:/ -m "$model"
+          sudo lpadmin -d EO175_PDF
+          lpstat -d | grep -Fx 'system default destination: EO175_PDF'
+          lpstat -v | awk '$NF !~ /^cups-pdf:\/$/ {exit 1}'
+          export EO_PDF175_PRINT_DIR="$HOME/PDF"
+          install -m 755 -d "$EO_PDF175_PRINT_DIR"
           node tests/desktop/pdf-175-packaged-smoke.cjs
       - name: Print scoped diagnostic tails on failure
         if: failure()
