@@ -32,8 +32,14 @@ async function noOffice(env){
   assert.equal(await env.page.evaluate(()=>EOLocalFailure),null);valid(await fs.readFile(saveAs));assert.deepEqual(await fs.readFile(source),saved);console.log('PASS native File > Save As PDF');
 
   await env.page.evaluate(()=>{window.EOLastPdf=null;const s=EOLocalSession,w=s.win,left=w.PDFE.getController('LeftMenu');left._saveAsFormat(left.leftMenu.menuFile,w.Asc.c_oAscFileType.PDF,'.pdf');});
+  // PDF Download displays the native copy-loss warning before choosing the path.
+  const warning=await modal(env);keys(env,'save',undefined,{window:warning});
+  for(let n=0;n<100&&nativeDialogs(env).includes(warning);n++)await new Promise(r=>setTimeout(r,50));
+  assert(!nativeDialogs(env).includes(warning),'The warning must close before selecting a destination');
   await choose(env,download);await outputReady(env,'EOLastPdf');
-  assert.equal(await env.page.evaluate(()=>EOLocalFailure),null);valid(await fs.readFile(download));console.log('PASS PDF Download as through the native destination chooser');
+  const result=await env.page.evaluate(()=>({error:EOLocalFailure,output:EOLastPdf}));
+  assert.equal(result.error,null);assert.equal(result.output?.name,path.basename(download),JSON.stringify(result));
+  valid(await fs.readFile(download));console.log('PASS PDF Download as through the native warning and destination chooser');
 
   await action(env.page,'print');const printDialog=await modal(env);keys(env,'escape',undefined,{window:printDialog});
   for(let n=0;n<100&&nativeDialogs(env).includes(printDialog);n++)await new Promise(r=>setTimeout(r,50));

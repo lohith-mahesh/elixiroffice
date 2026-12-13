@@ -57,7 +57,9 @@ jobs:
           PY
           touch desktop.Xauthority
           chmod 600 desktop.Xauthority
+          set +x
           xauth -f desktop.Xauthority add "$EO_DESKTOP_DISPLAY" MIT-MAGIC-COOKIE-1 "$(openssl rand -hex 16)"
+          set -x
           Xvfb "$EO_DESKTOP_DISPLAY" -screen 0 1280x900x24 -auth "$PWD/desktop.Xauthority" -nolisten tcp -noreset &
           export EO_XVFB_PID=$!
           trap 'kill "$EO_XVFB_PID" 2>/dev/null || true' EXIT
