@@ -1,0 +1,104 @@
+name: Draw shortcut #138 Windows and macOS QA
+on:
+  push:
+    branches: [qa/draw-138-native]
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'lohith-mahesh/elixiroffice'
+    runs-on: windows-2022
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out exact revision and extract verified Windows release
+        env:
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init .
+          git fetch --depth 1 https://github.com/lohith-mahesh/elixiroffice.git $env:CHECKOUT_SHA
+          git checkout --detach FETCH_HEAD
+          git fetch --depth 1 https://github.com/leag1234/elixiroffice.git 7c8f7dc68a6a4509f0f05e160b04315d8c046de9
+          $qa = Join-Path $env:RUNNER_TEMP eo138
+          New-Item -ItemType Directory $qa | Out-Null
+          $installer = Join-Path $qa elixir.exe
+          curl.exe --fail --location --retry 3 --max-time 240 -o $installer 'https://github.com/leag1234/elixiroffice/releases/download/v0.9.8/ElixirOffice-0.9.8-win-x64.exe'
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne '61890079ec26c9019dc206d7bdbac5845e44b9bd6ce8cefc2a17fb1b21c27902') { throw 'Unexpected release archive digest' }
+          $seven = 'C:\Program Files\7-Zip\7z.exe'
+          & $seven x -y "-o$qa\extracted" $installer | Select-Object -Last 6
+          $archive = @(Get-ChildItem "$qa\extracted" -Recurse -File -Filter app-64.7z)
+          if ($archive.Count -ne 1) { throw 'Missing or ambiguous x64 Electron payload' }
+          foreach($variant in @('upstream','candidate')) {
+            & $seven x -y "-o$qa\$variant" $archive[0].FullName | Select-Object -Last 6
+          }
+          npm install --prefix "$qa\tools" --no-audit --no-fund @electron/asar@3.4.1 playwright-core@1.58.2
+          node qa-native/pack.cjs $qa "$qa\upstream\resources" "$qa\candidate\resources"
+          "EO_QA=$qa" >> $env:GITHUB_ENV
+      - name: Verify direct and sequential shortcuts on native Windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $qa = $env:EO_QA
+          $env:EO_DESKTOP_ROOT = $qa
+          $env:EO_TEST_FONT_DECLINED = '1'
+          $env:EO_DRAW_BASELINE = "$qa\upstream\ElixirOffice.exe"
+          $env:EO_PACKAGE_EXECUTABLE = "$qa\candidate\ElixirOffice.exe"
+          $env:EO_DRAW_TEMPLATES = "$qa\candidate\resources\assets\templates"
+          $env:EO_PLAYWRIGHT = "$qa\tools\node_modules\playwright-core"
+          node --test tests/desktop/draw-shortcut.test.cjs
+          node tests/desktop/draw-shortcut-packaged.cjs
+      - name: Report Electron diagnostics
+        if: failure()
+        run: |
+          if ($env:EO_QA) { Get-ChildItem "$env:EO_QA\results\draw-*.log" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Tail 35 } }
+  macos:
+    if: github.repository == 'lohith-mahesh/elixiroffice'
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - name: Check out exact revision and extract verified macOS release
+        env:
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = arm64 ]
+          git init .
+          git fetch --depth 1 https://github.com/lohith-mahesh/elixiroffice.git "$CHECKOUT_SHA"
+          git checkout --detach FETCH_HEAD
+          git fetch --depth 1 https://github.com/leag1234/elixiroffice.git 7c8f7dc68a6a4509f0f05e160b04315d8c046de9
+          qa="$(mktemp -d /tmp/eo138.XXXXXX)"
+          curl --fail --location --retry 3 --max-time 240 -o "$qa/elixir.dmg" 'https://github.com/leag1234/elixiroffice/releases/download/v0.9.8/ElixirOffice-0.9.8-mac-arm64.dmg'
+          printf '%s  %s\n' 3935472c0ff341c5c71483306450ab76b9d46569744af5e37fc6e4d78558a269 "$qa/elixir.dmg" | shasum -a 256 -c -
+          hdiutil attach "$qa/elixir.dmg" -nobrowse -readonly -mountpoint "$qa/mount"
+          trap 'hdiutil detach "$qa/mount" >/dev/null' EXIT
+          ditto "$qa/mount/ElixirOffice.app" "$qa/upstream/ElixirOffice.app"
+          ditto "$qa/mount/ElixirOffice.app" "$qa/candidate/ElixirOffice.app"
+          npm install --prefix "$qa/tools" --no-audit --no-fund @electron/asar@3.4.1 playwright-core@1.58.2
+          node qa-native/pack.cjs "$qa" "$qa/upstream/ElixirOffice.app/Contents/Resources" "$qa/candidate/ElixirOffice.app/Contents/Resources"
+          for variant in upstream candidate; do
+            app="$qa/$variant/ElixirOffice.app"
+            codesign --force --deep --sign - --preserve-metadata=entitlements,flags "$app"
+            codesign --verify --deep --strict "$app"
+          done
+          printf 'EO_QA=%s\n' "$qa" >> "$GITHUB_ENV"
+      - name: Verify macOS keeps Option+J unchanged
+        run: |
+          set -euo pipefail
+          qa="$EO_QA"
+          export EO_DESKTOP_ROOT="$qa" EO_TEST_FONT_DECLINED=1
+          export EO_DRAW_BASELINE="$qa/upstream/ElixirOffice.app/Contents/MacOS/ElixirOffice"
+          export EO_PACKAGE_EXECUTABLE="$qa/candidate/ElixirOffice.app/Contents/MacOS/ElixirOffice"
+          export EO_DRAW_TEMPLATES="$qa/candidate/ElixirOffice.app/Contents/Resources/assets/templates"
+          export EO_PLAYWRIGHT="$qa/tools/node_modules/playwright-core"
+          node --test tests/desktop/draw-shortcut.test.cjs
+          node tests/desktop/draw-shortcut-packaged.cjs
+      - name: Report Electron diagnostics
+        if: failure()
+        run: |
+          for f in "${EO_QA:-/no-qa}"/results/draw-*.log; do
+            [ ! -f "$f" ] || tail -35 "$f"
+          done

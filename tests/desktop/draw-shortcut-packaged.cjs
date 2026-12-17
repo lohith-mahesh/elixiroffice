@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Requires extracted ElixirOffice packages, their public new-document templates,
-// an isolated X display, and the shared desktop harness (see docs/desktop.md).
+// an isolated desktop session, and the shared harness (see docs/desktop.md).
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -64,8 +64,9 @@ async function verify(executable, patched, ext, [editor, ns, controllerName], ex
     await reset(frame, k);
     await chord(k, 'j');
     let got = await state(frame);
-    assert.equal(got.tab, patched ? 'draw' : 'home', `${label}: held Alt+J (${JSON.stringify(got)})`);
-    if (patched) assert.equal(got.focused, true, `${label}: held chord stole editor focus`);
+    const opensDraw = patched && process.platform !== 'darwin';
+    assert.equal(got.tab, opensDraw ? 'draw' : 'home', `${label}: held Alt+J (${JSON.stringify(got)})`);
+    if (opensDraw) assert.equal(got.focused, true, `${label}: held chord stole editor focus`);
     console.log(label, 'held chord: OK');
 
     await reset(frame, k);
