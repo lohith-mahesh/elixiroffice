@@ -1,0 +1,83 @@
+name: Draw shortcut #138 packaged Linux QA
+on:
+  push:
+    branches: [qa/draw-138-packaged-linux]
+permissions:
+  contents: read
+jobs:
+  packaged-linux:
+    if: github.repository == 'lohith-mahesh/elixiroffice'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Fetch exact QA revision and verified public AppImage
+        env:
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init .
+          git fetch --depth 1 https://github.com/lohith-mahesh/elixiroffice.git "$CHECKOUT_SHA"
+          git checkout --detach FETCH_HEAD
+          sudo apt-get -qq update
+          sudo apt-get -qq install xvfb xauth x11-utils libgtk-3-0t64 libnss3 libasound2t64 libgbm1
+          qa="$(mktemp -d /tmp/eo138.XXXXXX)"
+          printf 'EO_QA=%s\n' "$qa" >> "$GITHUB_ENV"
+          curl --fail --location --retry 3 --max-time 240 -o "$qa/elixir.AppImage" 'https://github.com/leag1234/elixiroffice/releases/download/v0.9.8/ElixirOffice-0.9.8-x86_64.AppImage'
+          printf '%s  %s\n' 24203e2f6dc4d82a1ae8ef71644b24ccddd34ca507cfb32fdc2271f9968c1d70 "$qa/elixir.AppImage" | sha256sum --check
+      - name: Package paired upstream and candidate shells with released Electron and editor assets
+        run: |
+          set -euo pipefail
+          node --version
+          test "$(node -p 'Number(process.versions.node.split(".")[0])')" -ge 20
+          npm install --prefix "$EO_QA/tools" --no-audit --no-fund @electron/asar@3.4.1 playwright-core@1.58.2
+          qa="$EO_QA"
+          chmod +x "$qa/elixir.AppImage"
+          (cd "$qa"; ./elixir.AppImage --appimage-extract > extract.log)
+          asar="$qa/tools/node_modules/.bin/asar"
+          cp -a "$qa/squashfs-root" "$qa/upstream"
+          cp -a "$qa/squashfs-root" "$qa/candidate"
+          "$asar" extract "$qa/squashfs-root/resources/app.asar" "$qa/app"
+          git fetch --depth 1 https://github.com/leag1234/elixiroffice.git 7c8f7dc68a6a4509f0f05e160b04315d8c046de9
+          for f in desktop/*.cjs desktop/*.js desktop/*.html desktop/*.css desktop/tab-strings.json desktop/interface-size-strings.json desktop/icon.png; do
+            [ "$(basename "$f")" != build-identity-before-pack.cjs ] || continue
+            cp "$f" "$qa/app/$(basename "$f")"
+          done
+          "$asar" pack "$qa/app" "$qa/candidate/resources/app.next.asar"
+          mv "$qa/candidate/resources/app.next.asar" "$qa/candidate/resources/app.asar"
+          for f in renderer.js resources.cjs index.html; do
+            git show 7c8f7dc68a6a4509f0f05e160b04315d8c046de9:desktop/"$f" > "$qa/app/$f"
+          done
+          rm "$qa/app/draw-shortcut.js"
+          "$asar" pack "$qa/app" "$qa/upstream/resources/app.next.asar"
+          mv "$qa/upstream/resources/app.next.asar" "$qa/upstream/resources/app.asar"
+          for variant in upstream candidate; do
+            sudo chown root:root "$qa/$variant/chrome-sandbox"
+            sudo chmod 4755 "$qa/$variant/chrome-sandbox"
+          done
+          printf 'EO_DRAW_BASELINE=%s\nEO_PACKAGE_EXECUTABLE=%s\nEO_DRAW_TEMPLATES=%s\nEO_PLAYWRIGHT=%s\n' "$qa/upstream/elixiroffice" "$qa/candidate/elixiroffice" "$qa/candidate/resources/assets/templates" "$qa/tools/node_modules/playwright-core" >> "$GITHUB_ENV"
+      - name: Verify direct and sequential shortcuts on real editable documents
+        run: |
+          set -euo pipefail
+          chmod 700 "$EO_QA"
+          export EO_DESKTOP_ROOT="$EO_QA" EO_DESKTOP_DISPLAY=:93 EO_TEST_FONT_DECLINED=1
+          export XDG_RUNTIME_DIR="$EO_QA/xdg"
+          install -m 700 -d "$XDG_RUNTIME_DIR"
+          touch "$EO_QA/desktop.Xauthority"
+          chmod 600 "$EO_QA/desktop.Xauthority"
+          xauth -f "$EO_QA/desktop.Xauthority" add "$EO_DESKTOP_DISPLAY" MIT-MAGIC-COOKIE-1 "$(openssl rand -hex 16)"
+          Xvfb "$EO_DESKTOP_DISPLAY" -screen 0 1440x1000x24 -auth "$EO_QA/desktop.Xauthority" -nolisten tcp -noreset &
+          trap 'kill "$!" 2>/dev/null || true' EXIT
+          export DISPLAY="$EO_DESKTOP_DISPLAY" XAUTHORITY="$EO_QA/desktop.Xauthority"
+          for i in $(seq 1 50); do
+            if xdpyinfo >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          xdpyinfo >/dev/null
+          node --test tests/desktop/draw-shortcut.test.cjs
+          node tests/desktop/draw-shortcut-packaged.cjs
+      - name: Print isolated Electron diagnostics on failure
+        if: failure()
+        run: |
+          for f in "${EO_QA:-/no-qa}"/results/draw-*.log; do
+            [ ! -f "$f" ] || tail -35 "$f"
+          done
