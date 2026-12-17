@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Requires extracted ElixirOffice packages, their public new-document templates,
-// an isolated X display, and the shared desktop harness (see docs/desktop.md).
+// an isolated desktop session, and the shared harness (see docs/desktop.md).
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -64,8 +64,9 @@ async function verify(executable, patched, ext, [editor, ns, controllerName], ex
     await reset(frame, k);
     await chord(k, 'j');
     let got = await state(frame);
-    assert.equal(got.tab, patched ? 'draw' : 'home', `${label}: held Alt+J (${JSON.stringify(got)})`);
-    if (patched) assert.equal(got.focused, true, `${label}: held chord stole editor focus`);
+    const opensDraw = patched && process.platform !== 'darwin';
+    assert.equal(got.tab, opensDraw ? 'draw' : 'home', `${label}: held Alt+J (${JSON.stringify(got)})`);
+    if (opensDraw) assert.equal(got.focused, true, `${label}: held chord stole editor focus`);
     console.log(label, 'held chord: OK');
 
     await reset(frame, k);
@@ -101,7 +102,22 @@ async function verify(executable, patched, ext, [editor, ns, controllerName], ex
       await chord(k, 'j');
       assert.equal((await state(frame)).tab, 'home', `${label}: intercepted Alt+J in a text field`);
       await frame.locator('#draw-shortcut-test-field').evaluate(el => el.remove());
-      console.log(label, 'modifier and non-editor focus guards: OK');
+      await reset(frame, k);
+      const old = await frame.evaluate(() => {
+        const { localStorage, Utils } = window.Common;
+        const key = (localStorage.getKeysFilter()?.split(',')[0] || '') + 'settings-show-alt-hints';
+        const value = Utils.InternalSettings.get(key);
+        if (!value) throw Error('KeyTips were not enabled before the test');
+        Utils.InternalSettings.set(key, false);
+        return { key, value };
+      });
+      try {
+        await chord(k, 'j');
+        assert.equal((await state(frame)).tab, 'home', `${label}: ignored disabled KeyTips setting`);
+      } finally {
+        await frame.evaluate(({ key, value }) => window.Common.Utils.InternalSettings.set(key, value), old);
+      }
+      console.log(label, 'modifier, focus, and disabled-KeyTips guards: OK');
     }
     assert.deepEqual(await fs.readFile(file), await fs.readFile(path.join(templates, 'new.' + ext)), `${label}: test modified the fixture`);
     return home;
