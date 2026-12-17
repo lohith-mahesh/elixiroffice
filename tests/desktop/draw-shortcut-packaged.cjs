@@ -25,8 +25,13 @@ function state(frame) {
 }
 
 async function reset(frame, keyboard, tab = 'home') {
-  await keyboard.press('Escape');
-  await keyboard.press('Escape');
+  for (let i = 0; i < 3; i++) {
+    await keyboard.press('Escape');
+    // The existing HintManager defers the transition after Escape.
+    await frame.waitForTimeout(80);
+    if (!await frame.evaluate(() => window.Common.UI.HintManager.isHintVisible())) break;
+  }
+  assert.equal(await frame.evaluate(() => window.Common.UI.HintManager.isHintVisible()), false, 'could not close ribbon KeyTips');
   await frame.evaluate(name => {
     document.querySelector(`#toolbar .ribtab > a[data-tab="${name}"]`).click();
     window.AscCommon.g_inputContext.HtmlArea.focus();
@@ -40,7 +45,7 @@ async function chord(keyboard, key) {
   try { await keyboard.press(key); } finally { await keyboard.up('Alt'); }
 }
 
-async function verify(executable, patched, ext, [editor, ns, controllerName]) {
+async function verify(executable, patched, ext, [editor, ns, controllerName], expectedHomeShortcut) {
   const run = patched ? 'patched' : 'baseline';
   const temp = await fs.mkdtemp(path.join(root, 'draw-fixture-'));
   const file = path.join(temp, 'synthetic.' + ext);
@@ -73,10 +78,13 @@ async function verify(executable, patched, ext, [editor, ns, controllerName]) {
     await frame.waitForFunction(() => document.querySelector('#toolbar .ribtab.active > a')?.dataset.tab === 'draw', null, { timeout: 5000 });
     console.log(label, 'sequential KeyTips: OK');
 
-    await reset(frame, k, 'draw');
+    await reset(frame, k);
     await chord(k, 'h');
-    await frame.waitForFunction(() => document.querySelector('#toolbar .ribtab.active > a')?.dataset.tab === 'home', null, { timeout: 5000 });
-    console.log(label, 'existing Alt+H: OK');
+    await frame.waitForTimeout(200);
+    const home = await state(frame);
+    assert.equal(home.tab, 'home', `${label}: existing Alt+H left Home`);
+    if (patched) assert.deepEqual(home, expectedHomeShortcut, `${label}: existing Alt+H changed`);
+    console.log(label, 'existing Alt+H:', JSON.stringify(home));
 
     if (patched) {
       await reset(frame, k);
@@ -96,6 +104,7 @@ async function verify(executable, patched, ext, [editor, ns, controllerName]) {
       console.log(label, 'modifier and non-editor focus guards: OK');
     }
     assert.deepEqual(await fs.readFile(file), await fs.readFile(path.join(templates, 'new.' + ext)), `${label}: test modified the fixture`);
+    return home;
   } catch (error) {
     if (env?.errors.length) console.error(env.errors.slice(0, 12));
     throw error;
@@ -107,7 +116,7 @@ async function verify(executable, patched, ext, [editor, ns, controllerName]) {
 
 (async () => {
   for (const [ext, info] of Object.entries(editors)) {
-    await verify(baseline, false, ext, info);
-    await verify(candidate, true, ext, info);
+    const expectedHome = await verify(baseline, false, ext, info);
+    await verify(candidate, true, ext, info, expectedHome);
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
